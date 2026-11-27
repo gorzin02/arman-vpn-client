@@ -43,11 +43,17 @@ final class CoreManager: ObservableObject {
             var rawAddr = ""
             var token = ""
             for _ in 0..<35 {
-                if rawAddr.isEmpty, let validAddr = MobileDashboardAddress(), !validAddr.isEmpty {
-                    rawAddr = validAddr
+                if rawAddr.isEmpty {
+                    let validAddr = MobileDashboardAddress()
+                    if !validAddr.isEmpty {
+                        rawAddr = validAddr
+                    }
                 }
-                if token.isEmpty, let validToken = MobileDashboardToken(), !validToken.isEmpty {
-                    token = validToken
+                if token.isEmpty {
+                    let validToken = MobileDashboardToken()
+                    if !validToken.isEmpty {
+                        token = validToken
+                    }
                 }
                 if !rawAddr.isEmpty && !token.isEmpty {
                     break
@@ -55,7 +61,7 @@ final class CoreManager: ObservableObject {
                 Thread.sleep(forTimeInterval: 0.2)
             }
 
-            let liveProxy = MobileProxyAddress() ?? ""
+            let liveProxy = MobileProxyAddress()
             let base = rawAddr.isEmpty ? "127.0.0.1:10820" : rawAddr
             let root = base.hasPrefix("http") ? base : "http://\(base)"
             var components = URLComponents(string: "\(root)/app/")
@@ -75,17 +81,26 @@ final class CoreManager: ObservableObject {
     }
 
     func reloadDashboard() {
-        guard let currentURL = dashboardURL else { return }
-        let latestToken = MobileDashboardToken() ?? authToken
+        let latestToken = MobileDashboardToken()
         if !latestToken.isEmpty {
             authToken = latestToken
         }
-        if let liveProxy = MobileProxyAddress(), !liveProxy.isEmpty {
+        let liveProxy = MobileProxyAddress()
+        if !liveProxy.isEmpty {
             proxyAddress = liveProxy
         }
+        let rawAddr = MobileDashboardAddress()
+        let base = rawAddr.isEmpty ? "127.0.0.1:10820" : rawAddr
+        let root = base.hasPrefix("http") ? base : "http://\(base)"
+        var components = URLComponents(string: "\(root)/app/")
+        if !authToken.isEmpty {
+            components?.queryItems = [URLQueryItem(name: "token", value: authToken)]
+        }
+        let refreshedURL = components?.url ?? dashboardURL ?? URL(string: "\(root)/app/")
+
         dashboardURL = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            self.dashboardURL = currentURL
+            self.dashboardURL = refreshedURL
         }
     }
 
