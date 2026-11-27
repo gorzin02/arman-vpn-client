@@ -19,25 +19,9 @@ struct ArmanVPNApp: App {
     }
 }
 
-final class RedirectCookieCatcher: NSObject, URLSessionTaskDelegate {
-    var onResponse: ((HTTPURLResponse, URL?) -> Void)?
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        onResponse?(response, task.currentRequest?.url ?? response.url)
-        completionHandler(request)
-    }
-}
-
 final class CoreManager: ObservableObject {
     @Published var dashboardURL: URL?
     @Published var authToken: String = ""
-    @Published var serverCookies: [HTTPCookie] = []
     @Published var proxyAddress: String = ""
     @Published var exitCountry: String = ""
     @Published var isProxyOn: Bool = false
@@ -51,12 +35,14 @@ final class CoreManager: ObservableObject {
     private var statusTimer: Timer?
     private var hasStarted = false
 
+    // MARK: - Logging
+
     func appendLog(_ line: String) {
         DispatchQueue.main.async {
             let timestamp = ISO8601DateFormatter().string(from: Date())
             self.diagnosticLogs.append("[\(timestamp)] \(line)")
-            if self.diagnosticLogs.count > 160 {
-                self.diagnosticLogs.removeFirst(self.diagnosticLogs.count - 160)
+            if self.diagnosticLogs.count > 400 {
+                self.diagnosticLogs.removeFirst(self.diagnosticLogs.count - 400)
             }
         }
     }
@@ -69,6 +55,39 @@ final class CoreManager: ObservableObject {
         }
     }
 
+    func fullReport() -> String {
+        ([MobileDiagnostics()] + diagnosticLogs).joined(separator: "\n")
+    }
+
+    // MARK: - Data directory
+
+    /// Data lives in Application Support (not Documents) and is excluded from backups.
+    private func prepareDataDirectory() -> String {
+        let fm = FileManager.default
+        let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        var dir = support.appendingPathComponent("ArmanVPN", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dir.setResourceValues(values)
+
+        // Move data left by older builds from Documents.
+        if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            for name in ["accounts", "config.json", "dashboard.key"] {
+                let old = docs.appendingPathComponent(name)
+                let new = dir.appendingPathComponent(name)
+                if fm.fileExists(atPath: old.path), !fm.fileExists(atPath: new.path) {
+                    try? fm.moveItem(at: old, to: new)
+                }
+            }
+            try? fm.removeItem(at: docs.appendingPathComponent("local-api.token"))
+        }
+        return dir.path
+    }
+
+    // MARK: - Core lifecycle
+
     func startCore() {
         guard !hasStarted else { return }
         hasStarted = true
@@ -77,11 +96,11 @@ final class CoreManager: ObservableObject {
         startStatusPolling()
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!.path
-            self.appendLog("Starting Go core in \(docsDir)")
+            let dataDir = self.prepareDataDirectory()
+            self.appendLog("Starting Go core")
 
             var startError: NSError?
-            let started = MobileStart(docsDir, true, &startError)
+            let started = MobileStart(dataDir, true, &startError)
             if !started {
                 let errText = startError?.localizedDescription ?? MobileLastError()
                 let diag = MobileDiagnostics()
@@ -120,29 +139,29 @@ final class CoreManager: ObservableObject {
                 Thread.sleep(forTimeInterval: 0.2)
             }
 
-            let coreSnap = MobileDiagnostics()
-            self.appendLog("Core Snapshot: \(coreSnap)")
+            self.appendLog("Core snapshot: \(MobileDiagnostics())")
 
             if rawAddr.isEmpty {
-                self.setDiagnosis("پورت داشبورد محلی باز نشد (DashboardAddress خالی است).\n\(coreSnap)")
+                self.setDiagnosis("پورت داشبورد محلی باز نشد (DashboardAddress خالی است).\n\(MobileDiagnostics())")
+                return
+            }
+            if token.isEmpty {
+                self.setDiagnosis("توکن محلی ساخته نشد (local-api.token).\n\(MobileDiagnostics())")
                 return
             }
 
             let root = rawAddr.hasPrefix("http") ? rawAddr : "http://\(rawAddr)"
-            self.inspectAppJSHead(root: root)
+            self.checkLocalAPI(root: root, token: token)
 
-            self.discoverSignInLinkAndSession(root: root, token: token) { capturedCookies, targetURL in
-                let liveProxy = MobileProxyAddress()
-                let liveCountry = MobileExitCountry()
-
-                self.appendLog("Opening WebView URL: \(targetURL.absoluteString) (cookies=\(capturedCookies.count))")
-                DispatchQueue.main.async {
-                    self.proxyAddress = liveProxy
-                    self.exitCountry = liveCountry
-                    self.authToken = token
-                    self.serverCookies = capturedCookies
-                    self.dashboardURL = targetURL
-                }
+            guard let url = URL(string: root + "/app/") else {
+                self.setDiagnosis("آدرس داشبورد نامعتبر است: \(root)")
+                return
+            }
+            DispatchQueue.main.async {
+                self.proxyAddress = MobileProxyAddress()
+                self.exitCountry = MobileExitCountry()
+                self.authToken = token
+                self.dashboardURL = url
             }
         }
     }
@@ -160,194 +179,121 @@ final class CoreManager: ObservableObject {
         }
     }
 
-    private func inspectAppJSHead(root: String) {
-        guard let jsURL = URL(string: "\(root)/app/app.js") else { return }
-        let sem = DispatchSemaphore(value: 0)
-        URLSession.shared.dataTask(with: jsURL) { data, _, _ in
-            defer { sem.signal() }
-            guard let data = data, let text = String(data: data, encoding: .utf8) else { return }
-            let head = String(text.prefix(1200)).replacingOccurrences(of: "\n", with: " ")
-            self.appendLog("app.js head: \(head)")
-            if let range = text.range(of: "async function start") ?? text.range(of: "function start(") {
-                let end = text.index(range.lowerBound, offsetBy: 900, limitedBy: text.endIndex) ?? text.endIndex
-                let startBody = String(text[range.lowerBound..<end]).replacingOccurrences(of: "\n", with: " ")
-                self.appendLog("app.js start(): \(startBody)")
-            }
-        }.resume()
-        _ = sem.wait(timeout: .now() + 2.0)
-    }
-
-    private func discoverSignInLinkAndSession(
-        root: String,
-        token: String,
-        completion: @escaping ([HTTPCookie], URL) -> Void
-    ) {
-        let fallbackURL = URL(string: "\(root)/app/")!
-        guard !token.isEmpty else {
-            completion([], fallbackURL)
+    func reloadDashboard() {
+        appendLog("Manual reload requested")
+        fatalDiagnosis = nil
+        let token = MobileDashboardToken()
+        let addr = MobileDashboardAddress()
+        guard !addr.isEmpty, !token.isEmpty else {
+            setDiagnosis("آدرس یا توکن داشبورد هنگام بارگذاری مجدد خالی بود.\n\(MobileDiagnostics())")
             return
         }
-
-        let encoded = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
-        let candidateStrings: [String] = [
-            // Query variants on / and /app/
-            "\(root)/?token=\(encoded)",
-            "\(root)/?t=\(encoded)",
-            "\(root)/?key=\(encoded)",
-            "\(root)/?secret=\(encoded)",
-            "\(root)/?code=\(encoded)",
-            "\(root)/?auth=\(encoded)",
-            "\(root)/?session=\(encoded)",
-            "\(root)/?access_token=\(encoded)",
-            "\(root)/?local_token=\(encoded)",
-            "\(root)/?api_token=\(encoded)",
-            "\(root)/?signin=\(encoded)",
-            "\(root)/?login=\(encoded)",
-            "\(root)/app/?t=\(encoded)",
-            "\(root)/app/?key=\(encoded)",
-            "\(root)/app/?secret=\(encoded)",
-            "\(root)/app/?code=\(encoded)",
-            "\(root)/app/?session=\(encoded)",
-            "\(root)/app/?access_token=\(encoded)",
-            "\(root)/app/?signin=\(encoded)",
-            "\(root)/app/?login=\(encoded)",
-            // Subpath + query variants
-            "\(root)/signin?token=\(encoded)",
-            "\(root)/sign-in?token=\(encoded)",
-            "\(root)/callback?token=\(encoded)",
-            "\(root)/session?token=\(encoded)",
-            "\(root)/token?token=\(encoded)",
-            "\(root)/local?token=\(encoded)",
-            "\(root)/local-login?token=\(encoded)",
-            "\(root)/autologin?token=\(encoded)",
-            "\(root)/auto-login?token=\(encoded)",
-            "\(root)/open?token=\(encoded)",
-            "\(root)/enter?token=\(encoded)",
-            "\(root)/start?token=\(encoded)",
-            "\(root)/dashboard?token=\(encoded)",
-            "\(root)/app/signin?token=\(encoded)",
-            "\(root)/app/sign-in?token=\(encoded)",
-            "\(root)/app/login?token=\(encoded)",
-            "\(root)/app/auth?token=\(encoded)",
-            "\(root)/app/callback?token=\(encoded)",
-            "\(root)/app/session?token=\(encoded)",
-            "\(root)/app/token?token=\(encoded)",
-            "\(root)/app/local?token=\(encoded)",
-            "\(root)/app/open?token=\(encoded)",
-            "\(root)/api/signin?token=\(encoded)",
-            "\(root)/api/sign-in?token=\(encoded)",
-            "\(root)/api/callback?token=\(encoded)",
-            "\(root)/api/local?token=\(encoded)",
-            "\(root)/api/auto-login?token=\(encoded)",
-            "\(root)/api/autologin?token=\(encoded)",
-            "\(root)/api/exchange?token=\(encoded)",
-            "\(root)/api/redeem?token=\(encoded)",
-            "\(root)/api/open?token=\(encoded)",
-            // Path parameter variants
-            "\(root)/signin/\(encoded)",
-            "\(root)/sign-in/\(encoded)",
-            "\(root)/login/\(encoded)",
-            "\(root)/auth/\(encoded)",
-            "\(root)/token/\(encoded)",
-            "\(root)/session/\(encoded)",
-            "\(root)/callback/\(encoded)",
-            "\(root)/local/\(encoded)",
-            "\(root)/open/\(encoded)",
-            "\(root)/dashboard/\(encoded)",
-            "\(root)/app/signin/\(encoded)",
-            "\(root)/app/login/\(encoded)",
-            "\(root)/app/auth/\(encoded)",
-            "\(root)/app/token/\(encoded)",
-            "\(root)/app/session/\(encoded)",
-            "\(root)/app/callback/\(encoded)",
-            "\(root)/api/session/\(encoded)",
-            "\(root)/api/auth/\(encoded)",
-            "\(root)/api/login/\(encoded)",
-            "\(root)/api/token/\(encoded)"
-        ]
-
-        let lock = NSLock()
-        var collectedCookies: [HTTPCookie] = []
-        var winningURL: URL? = nil
-        let group = DispatchGroup()
-
-        for urlStr in candidateStrings {
-            guard let probeURL = URL(string: urlStr) else { continue }
-            group.enter()
-
-            let config = URLSessionConfiguration.ephemeral
-            config.httpCookieAcceptPolicy = .always
-            config.httpShouldSetCookies = true
-
-            let catcher = RedirectCookieCatcher()
-            catcher.onResponse = { httpResp, reqURL in
-                if let fields = httpResp.allHeaderFields as? [String: String],
-                   let cookieURL = reqURL ?? httpResp.url {
-                    let parsed = HTTPCookie.cookies(withResponseHeaderFields: fields, for: cookieURL)
-                    if !parsed.isEmpty {
-                        self.appendLog("Redirect Set-Cookie on \(probeURL.path)?\(probeURL.query ?? ""): \(parsed.map { $0.name })")
-                        lock.lock()
-                        collectedCookies.append(contentsOf: parsed)
-                        if winningURL == nil { winningURL = probeURL }
-                        lock.unlock()
-                    }
-                }
-            }
-
-            let session = URLSession(configuration: config, delegate: catcher, delegateQueue: nil)
-            var req = URLRequest(url: probeURL)
-            req.timeoutInterval = 2.0
-
-            session.dataTask(with: req) { _, response, _ in
-                defer {
-                    session.finishTasksAndInvalidate()
-                    group.leave()
-                }
-                guard let httpResp = response as? HTTPURLResponse else { return }
-                let pathAndQuery = probeURL.query != nil ? "\(probeURL.path)?\(probeURL.query!.prefix(14))..." : probeURL.path
-                if httpResp.statusCode != 404 && probeURL.path != "/" && probeURL.path != "/app/" {
-                    self.appendLog("Probe \(pathAndQuery) -> HTTP \(httpResp.statusCode)")
-                }
-                if let fields = httpResp.allHeaderFields as? [String: String],
-                   let cookieURL = httpResp.url {
-                    let parsed = HTTPCookie.cookies(withResponseHeaderFields: fields, for: cookieURL)
-                    if !parsed.isEmpty {
-                        self.appendLog("Response Set-Cookie on \(pathAndQuery): \(parsed.map { $0.name })")
-                        lock.lock()
-                        collectedCookies.append(contentsOf: parsed)
-                        if winningURL == nil { winningURL = probeURL }
-                        lock.unlock()
-                    }
-                }
-                if let stored = config.httpCookieStorage?.cookies, !stored.isEmpty {
-                    lock.lock()
-                    collectedCookies.append(contentsOf: stored)
-                    if winningURL == nil { winningURL = probeURL }
-                    lock.unlock()
-                }
-            }.resume()
-        }
-
-        group.notify(queue: .global(qos: .userInitiated)) {
-            let uniqueCookies = self.deduplicateCookies(collectedCookies)
-            let finalTarget = winningURL ?? URL(string: "\(root)/app/?token=\(encoded)#token=\(encoded)")!
-            self.appendLog("Auth discovery complete: winningURL=\(winningURL?.absoluteString ?? "none"), cookies=\(uniqueCookies.count)")
-            completion(uniqueCookies, finalTarget)
+        authToken = token
+        let root = addr.hasPrefix("http") ? addr : "http://\(addr)"
+        guard let url = URL(string: root + "/app/") else { return }
+        dashboardURL = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            self.dashboardURL = url
         }
     }
 
-    private func deduplicateCookies(_ cookies: [HTTPCookie]) -> [HTTPCookie] {
-        var seen = Set<String>()
-        var result: [HTTPCookie] = []
-        for c in cookies {
-            let key = "\(c.name)=\(c.value)"
-            if !seen.contains(key) {
-                seen.insert(key)
-                result.append(c)
+    // MARK: - Local API (auth: X-Local-Token header)
+
+    private func fetchLocal(
+        root: String,
+        path: String,
+        token: String,
+        timeout: TimeInterval = 4,
+        completion: @escaping (Int, Data, String?) -> Void
+    ) {
+        guard let url = URL(string: root + path) else {
+            completion(-1, Data(), "bad url")
+            return
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        req.setValue(token, forHTTPHeaderField: "X-Local-Token")
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            completion(code, data ?? Data(), err?.localizedDescription)
+        }.resume()
+    }
+
+    private func snippet(_ data: Data, token: String, limit: Int = 160) -> String {
+        var s = String(decoding: data.prefix(limit), as: UTF8.self)
+        s = s.replacingOccurrences(of: "\n", with: " ")
+        if !token.isEmpty {
+            s = s.replacingOccurrences(of: token, with: "***")
+        }
+        return s
+    }
+
+    private func checkLocalAPI(root: String, token: String) {
+        for path in ["/api/status", "/api/session"] {
+            fetchLocal(root: root, path: path, token: token) { code, data, err in
+                self.appendLog("LocalAPI \(path) -> \(code) \(err ?? self.snippet(data, token: token))")
             }
         }
-        return result
     }
+
+    private func contexts(of keyword: String, in text: String, radius: Int = 200, limit: Int = 2) -> [String] {
+        var out: [String] = []
+        var searchRange = text.startIndex..<text.endIndex
+        while out.count < limit,
+              let r = text.range(of: keyword, options: .caseInsensitive, range: searchRange) {
+            let lo = text.index(r.lowerBound, offsetBy: -radius, limitedBy: text.startIndex) ?? text.startIndex
+            let hi = text.index(r.upperBound, offsetBy: radius, limitedBy: text.endIndex) ?? text.endIndex
+            out.append(String(text[lo..<hi]).replacingOccurrences(of: "\n", with: " "))
+            searchRange = r.upperBound..<text.endIndex
+        }
+        return out
+    }
+
+    /// Lists the API paths the dashboard uses, tests the safe GET ones with
+    /// the X-Local-Token header, and logs how app.js handles login/session.
+    func runAPIReport() {
+        let addr = MobileDashboardAddress()
+        let token = MobileDashboardToken()
+        guard !addr.isEmpty, !token.isEmpty else {
+            appendLog("API report: address or token is empty")
+            return
+        }
+        let root = addr.hasPrefix("http") ? addr : "http://\(addr)"
+        appendLog("API report: started")
+
+        fetchLocal(root: root, path: "/app/app.js", token: token, timeout: 8) { code, data, err in
+            guard code == 200, let js = String(data: data, encoding: .utf8) else {
+                self.appendLog("API report: app.js -> \(code) \(err ?? "")")
+                return
+            }
+
+            var found = Set<String>()
+            if let re = try? NSRegularExpression(pattern: "/api/[A-Za-z0-9_\\-]+(?:/[A-Za-z0-9_\\-]+)*") {
+                let ns = js as NSString
+                for m in re.matches(in: js, range: NSRange(location: 0, length: ns.length)) {
+                    found.insert(ns.substring(with: m.range))
+                }
+            }
+            let paths = found.sorted()
+            self.appendLog("API report: endpoints in app.js = \(paths.joined(separator: " "))")
+
+            for key in ["login", "signin", "password", "Authorization", "authenticated"] {
+                for ctx in self.contexts(of: key, in: js) {
+                    self.appendLog("app.js [\(key)]: \(ctx)")
+                }
+            }
+
+            let skip = ["stream", "logout", "quit", "shutdown", "restart", "reset",
+                        "delete", "clear", "remove", "update", "install", "upgrade"]
+            for p in paths where !skip.contains(where: { p.lowercased().contains($0) }) {
+                self.fetchLocal(root: root, path: p, token: token) { code, data, err in
+                    self.appendLog("API GET \(p) -> \(code) \(err ?? self.snippet(data, token: token))")
+                }
+            }
+        }
+    }
+
+    // MARK: - Status polling
 
     private func startStatusPolling() {
         DispatchQueue.main.async {
@@ -367,29 +313,7 @@ final class CoreManager: ObservableObject {
         }
     }
 
-    func reloadDashboard() {
-        appendLog("Manual reload requested")
-        fatalDiagnosis = nil
-        let latestToken = MobileDashboardToken()
-        if !latestToken.isEmpty {
-            authToken = latestToken
-        }
-        let rawAddr = MobileDashboardAddress()
-        if rawAddr.isEmpty {
-            setDiagnosis("آدرس داشبورد هنگام بارگذاری مجدد خالی بود.\n\(MobileDiagnostics())")
-            return
-        }
-        let root = rawAddr.hasPrefix("http") ? rawAddr : "http://\(rawAddr)"
-        discoverSignInLinkAndSession(root: root, token: authToken) { capturedCookies, targetURL in
-            DispatchQueue.main.async {
-                self.serverCookies = capturedCookies
-                self.dashboardURL = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    self.dashboardURL = targetURL
-                }
-            }
-        }
-    }
+    // MARK: - Background keep-alive
 
     private func enableBackgroundKeepAlive() {
         do {
@@ -416,6 +340,8 @@ final class CoreManager: ObservableObject {
     }
 }
 
+// MARK: - UI
+
 struct ContentView: View {
     @EnvironmentObject var coreManager: CoreManager
     @State private var copiedAlert = false
@@ -435,7 +361,7 @@ struct ContentView: View {
                             .bold()
                             .foregroundColor(.orange)
                     } else {
-                        Text("پراکسی محلی: 127.0.0.1:10810 (آماده)")
+                        Text("پراکسی خاموش است یا هنوز حسابی اضافه نشده")
                             .font(.caption)
                             .bold()
                     }
@@ -458,6 +384,16 @@ struct ContentView: View {
 
                 Button(coreManager.showDiagnostics ? "بستن" : "گزارش") {
                     coreManager.showDiagnostics.toggle()
+                }
+                .font(.caption)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.secondary.opacity(0.15))
+                .cornerRadius(6)
+
+                Button("API") {
+                    coreManager.showDiagnostics = true
+                    coreManager.runAPIReport()
                 }
                 .font(.caption)
                 .padding(.horizontal, 8)
@@ -502,8 +438,7 @@ struct ContentView: View {
                             .bold()
                         Spacer()
                         Button(copiedAlert ? "کپی شد ✓" : "کپی گزارش") {
-                            let fullReport = ([MobileDiagnostics()] + coreManager.diagnosticLogs).joined(separator: "\n")
-                            UIPasteboard.general.string = fullReport
+                            UIPasteboard.general.string = coreManager.fullReport()
                             copiedAlert = true
                             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                                 copiedAlert = false
@@ -512,11 +447,11 @@ struct ContentView: View {
                         .font(.caption2)
                     }
                     ScrollView {
-                        Text(([MobileDiagnostics()] + coreManager.diagnosticLogs).joined(separator: "\n"))
+                        Text(coreManager.fullReport())
                             .font(.system(size: 10, design: .monospaced))
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(maxHeight: 160)
+                    .frame(maxHeight: 220)
                 }
                 .padding(10)
                 .background(Color(.secondarySystemBackground))
@@ -526,7 +461,6 @@ struct ContentView: View {
                 DashboardWebView(
                     url: url,
                     token: coreManager.authToken,
-                    cookies: coreManager.serverCookies,
                     coreManager: coreManager
                 )
             } else {
@@ -551,7 +485,6 @@ final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 struct DashboardWebView: UIViewRepresentable {
     let url: URL
     let token: String
-    let cookies: [HTTPCookie]
     let coreManager: CoreManager
 
     func makeCoordinator() -> Coordinator {
@@ -572,9 +505,10 @@ struct DashboardWebView: UIViewRepresentable {
             return "\"\""
         }()
 
-        let injectionJS = """
+        // Raw string: backslashes are literal, interpolation is \#( ).
+        let injectionJS = #"""
         (function() {
-            const tok = \(tokenJSON);
+            const tok = \#(tokenJSON);
             function report(msg) {
                 try {
                     if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.diag) {
@@ -582,40 +516,91 @@ struct DashboardWebView: UIViewRepresentable {
                     }
                 } catch (e) {}
             }
-            if (tok) {
-                const keys = [
-                    'token', 'local-api.token', 'local_api_token', 'localApiToken',
-                    'dashboard_token', 'dashboardToken', 'dashboard.token',
-                    'api_token', 'apiToken', 'auth_token', 'authToken',
-                    'local_token', 'localToken', 'access_token', 'console_token', 'arman_token'
-                ];
-                for (const k of keys) {
-                    try { localStorage.setItem(k, tok); } catch (e) {}
-                    try { sessionStorage.setItem(k, tok); } catch (e) {}
-                }
+            function isLocal(u) {
+                return u.startsWith('/') || u.includes('127.0.0.1') || u.includes('localhost');
             }
+
             const origFetch = window.fetch;
             window.fetch = async function(input, init) {
                 const reqUrl = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
                 const nextInit = Object.assign({}, init || {});
                 const headers = new Headers(nextInit.headers || (input && input.headers ? input.headers : undefined));
-                if (tok && (reqUrl.startsWith('/') || reqUrl.includes('127.0.0.1') || reqUrl.includes('localhost'))) {
-                    if (!headers.has('Authorization')) headers.set('Authorization', 'Bearer ' + tok);
-                    if (!headers.has('X-Token')) headers.set('X-Token', tok);
-                    if (!headers.has('X-Local-Token')) headers.set('X-Local-Token', tok);
+                if (tok && isLocal(reqUrl)) {
+                    headers.set('X-Local-Token', tok);
                 }
                 nextInit.headers = headers;
                 nextInit.credentials = 'include';
                 const resp = await origFetch.call(this, input, nextInit);
-                let snippet = '';
-                try { snippet = (await resp.clone().text()).slice(0, 180); } catch (e) {}
-                if (reqUrl.includes('/api/') || !resp.ok) {
-                    report('FETCH ' + resp.status + ' ' + reqUrl + ' -> ' + snippet);
-                }
+                try {
+                    const ct = resp.headers.get('content-type') || '';
+                    if (!ct.includes('event-stream') && (reqUrl.includes('/api/') || !resp.ok)) {
+                        resp.clone().text().then(function(t) {
+                            var s = String(t).slice(0, 180);
+                            if (tok) { s = s.split(tok).join('***'); }
+                            report('FETCH ' + resp.status + ' ' + reqUrl + ' -> ' + s);
+                        }).catch(function() {});
+                    }
+                } catch (e) {}
                 return resp;
             };
+
+            // EventSource cannot send headers, so replace it with a fetch-based one.
+            class HeaderEventSource {
+                constructor(url) {
+                    this.url = url;
+                    this.readyState = 0;
+                    this.onmessage = null;
+                    this.onerror = null;
+                    this.onopen = null;
+                    this._ctl = new AbortController();
+                    this._run();
+                }
+                async _run() {
+                    try {
+                        const resp = await window.fetch(this.url, {
+                            signal: this._ctl.signal,
+                            headers: { 'Accept': 'text/event-stream' }
+                        });
+                        if (!resp.ok || !resp.body) { throw new Error('status ' + resp.status); }
+                        this.readyState = 1;
+                        if (this.onopen) { this.onopen({}); }
+                        const reader = resp.body.getReader();
+                        const dec = new TextDecoder();
+                        let buf = '';
+                        for (;;) {
+                            const r = await reader.read();
+                            if (r.done) { break; }
+                            buf += dec.decode(r.value, { stream: true });
+                            let idx;
+                            while ((idx = buf.indexOf('\n\n')) >= 0) {
+                                const chunk = buf.slice(0, idx);
+                                buf = buf.slice(idx + 2);
+                                const data = chunk.split('\n')
+                                    .filter(function(l) { return l.startsWith('data:'); })
+                                    .map(function(l) { return l.slice(5).replace(/^ /, ''); })
+                                    .join('\n');
+                                if (data && this.onmessage) { this.onmessage({ data: data }); }
+                            }
+                        }
+                        throw new Error('closed');
+                    } catch (e) {
+                        if (this._ctl.signal.aborted) { return; }
+                        this.readyState = 0;
+                        if (this.onerror) { this.onerror({}); }
+                        var self = this;
+                        setTimeout(function() {
+                            if (!self._ctl.signal.aborted) { self._run(); }
+                        }, 3000);
+                    }
+                }
+                close() {
+                    this._ctl.abort();
+                    this.readyState = 2;
+                }
+            }
+            window.EventSource = HeaderEventSource;
         })();
-        """
+        """#
 
         let script = WKUserScript(source: injectionJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
         contentController.addUserScript(script)
@@ -623,29 +608,15 @@ struct DashboardWebView: UIViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
+        if #available(iOS 16.4, *) {
+            webView.isInspectable = true
+        }
 
         var request = URLRequest(url: url)
         if !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            request.setValue(token, forHTTPHeaderField: "X-Token")
             request.setValue(token, forHTTPHeaderField: "X-Local-Token")
         }
-
-        if cookies.isEmpty {
-            webView.load(request)
-            return webView
-        }
-
-        let group = DispatchGroup()
-        for cookie in cookies {
-            group.enter()
-            config.websiteDataStore.httpCookieStore.setCookie(cookie) {
-                group.leave()
-            }
-        }
-        group.notify(queue: .main) {
-            webView.load(request)
-        }
+        webView.load(request)
         return webView
     }
 
@@ -662,6 +633,14 @@ struct DashboardWebView: UIViewRepresentable {
             if let text = message.body as? String {
                 coreManager.appendLog("WebView: \(text)")
             }
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            coreManager.appendLog("WebView navigation failed: \(error.localizedDescription)")
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            coreManager.appendLog("WebView load failed: \(error.localizedDescription)")
         }
     }
 }
