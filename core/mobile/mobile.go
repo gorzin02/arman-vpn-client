@@ -32,6 +32,8 @@ var (
 	done    chan struct{}
 	// tunConfigFile is hev-socks5-tunnel's configuration (TunConfig).
 	tunConfigFile string
+	// tokenFile is the path to the local API auth token written by Run.
+	tokenFile string
 	// stopErr and stoppedAt are why and when the daemon last stopped by
 	// itself (Run returned without Stop).
 	stopErr   error
@@ -84,6 +86,7 @@ func Start(dataDir string, on bool) error {
 	// on the API port before this run has bound it; Run writes a new one
 	// once it has.
 	_ = os.Remove(paths.LocalToken)
+	tokenFile = paths.LocalToken
 	tunConfigFile = filepath.Join(paths.Dir, "tun2socks.yml")
 	_ = os.Remove(tunConfigFile)
 	// What the app's in-app updates of 1.0.6 downloaded: nothing removes it
@@ -212,6 +215,21 @@ func DashboardAddress() string {
 		return ""
 	}
 	return d.PrivateDashboardAddress()
+}
+
+// DashboardToken returns the local API auth token once Run has written it, or "".
+func DashboardToken() string {
+	mu.Lock()
+	f := tokenFile
+	mu.Unlock()
+	if f == "" {
+		return ""
+	}
+	b, err := os.ReadFile(f)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 // DirectApps lists, one per line, the apps of the routing region that the
