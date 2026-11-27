@@ -1,0 +1,57 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+
+      - name: Install XcodeGen & Gomobile
+        run: |
+          brew install xcodegen
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          gomobile init
+
+      - name: Compile Go Core to XCFramework
+        run: |
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          cd core
+          gomobile bind -target=ios -o ../ios/Core.xcframework ./mobile
+
+      - name: Generate Xcode Project & Archive
+        run: |
+          cd ios
+          xcodegen generate
+          xcodebuild -project ArmanVPN.xcodeproj \
+            -scheme ArmanVPN \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/ArmanVPN.xcarchive \
+            archive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package Unsigned IPA
+        run: |
+          cd ios
+          mkdir -p Payload
+          cp -r build/ArmanVPN.xcarchive/Products/Applications/ArmanVPN.app Payload/
+          zip -r ArmanVPN-iOS.ipa Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArmanVPN-iOS
+          path: ios/ArmanVPN-iOS.ipa
