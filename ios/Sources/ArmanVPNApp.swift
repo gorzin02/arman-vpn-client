@@ -19,13 +19,27 @@ struct ArmanVPNApp: App {
     }
 }
 
+final class RedirectCookieCatcher: NSObject, URLSessionTaskDelegate {
+    var onResponse: ((HTTPURLResponse, URL?) -> Void)?
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        onResponse?(response, task.currentRequest?.url ?? response.url)
+        completionHandler(request)
+    }
+}
+
 final class CoreManager: ObservableObject {
     @Published var dashboardURL: URL?
     @Published var authToken: String = ""
     @Published var serverCookies: [HTTPCookie] = []
     @Published var proxyAddress: String = ""
     @Published var exitCountry: String = ""
-    @Published var speedText: String = "0,0"
     @Published var isProxyOn: Bool = false
     @Published var isConnecting: Bool = false
     @Published var statusMessage: String = "در حال راه‌اندازی هسته..."
@@ -41,8 +55,8 @@ final class CoreManager: ObservableObject {
         DispatchQueue.main.async {
             let timestamp = ISO8601DateFormatter().string(from: Date())
             self.diagnosticLogs.append("[\(timestamp)] \(line)")
-            if self.diagnosticLogs.count > 150 {
-                self.diagnosticLogs.removeFirst(self.diagnosticLogs.count - 150)
+            if self.diagnosticLogs.count > 160 {
+                self.diagnosticLogs.removeFirst(self.diagnosticLogs.count - 160)
             }
         }
     }
@@ -115,24 +129,19 @@ final class CoreManager: ObservableObject {
             }
 
             let root = rawAddr.hasPrefix("http") ? rawAddr : "http://\(rawAddr)"
-            let discoveredAPIs = self.inspectFrontendAndDiscoverAPIs(root: root)
+            self.inspectAppJSHead(root: root)
 
-            self.performComprehensiveAuthHandshake(
-                root: root,
-                token: token,
-                discoveredAPIs: discoveredAPIs
-            ) { capturedCookies in
-                let finalURL = self.buildAuthenticatedAppURL(root: root, token: token)
+            self.discoverSignInLinkAndSession(root: root, token: token) { capturedCookies, targetURL in
                 let liveProxy = MobileProxyAddress()
                 let liveCountry = MobileExitCountry()
 
-                self.appendLog("Opening WebView URL: \(finalURL.absoluteString) (cookies=\(capturedCookies.count))")
+                self.appendLog("Opening WebView URL: \(targetURL.absoluteString) (cookies=\(capturedCookies.count))")
                 DispatchQueue.main.async {
                     self.proxyAddress = liveProxy
                     self.exitCountry = liveCountry
                     self.authToken = token
                     self.serverCookies = capturedCookies
-                    self.dashboardURL = finalURL
+                    self.dashboardURL = targetURL
                 }
             }
         }
@@ -151,210 +160,193 @@ final class CoreManager: ObservableObject {
         }
     }
 
-    private func buildAuthenticatedAppURL(root: String, token: String) -> URL {
-        guard !token.isEmpty else {
-            return URL(string: "\(root)/app/")!
-        }
-        let encoded = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
-        var components = URLComponents(string: "\(root)/app/")
-        components?.queryItems = [
-            URLQueryItem(name: "token", value: token),
-            URLQueryItem(name: "local_token", value: token),
-            URLQueryItem(name: "api_token", value: token),
-            URLQueryItem(name: "auth", value: token)
-        ]
-        components?.percentEncodedFragment = "token=\(encoded)"
-        return components?.url ?? URL(string: "\(root)/app/?token=\(encoded)#token=\(encoded)")!
-    }
-
-    private func inspectFrontendAndDiscoverAPIs(root: String) -> [String] {
-        var discovered: Set<String> = [
-            "/api/login",
-            "/api/auth",
-            "/api/session",
-            "/api/local-login",
-            "/api/token",
-            "/api/auth/token",
-            "/api/auth/session"
-        ]
-
-        guard let appURL = URL(string: "\(root)/app/") else {
-            return Array(discovered)
-        }
-
+    private func inspectAppJSHead(root: String) {
+        guard let jsURL = URL(string: "\(root)/app/app.js") else { return }
         let sem = DispatchSemaphore(value: 0)
-        URLSession.shared.dataTask(with: appURL) { data, _, _ in
+        URLSession.shared.dataTask(with: jsURL) { data, _, _ in
             defer { sem.signal() }
-            guard let data = data, let html = String(data: data, encoding: .utf8) else { return }
-
-            let pattern = #"<script[^>]+src=["']([^"']+)["']"#
-            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) {
-                let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
-                let matches = regex.matches(in: html, options: [], range: nsRange)
-                for match in matches {
-                    if let srcRange = Range(match.range(at: 1), in: html) {
-                        let src = String(html[srcRange])
-                        let scriptURL: URL?
-                        if src.hasPrefix("http") {
-                            scriptURL = URL(string: src)
-                        } else if src.hasPrefix("/") {
-                            scriptURL = URL(string: "\(root)\(src)")
-                        } else {
-                            scriptURL = URL(string: "\(root)/app/\(src)")
-                        }
-                        if let sURL = scriptURL {
-                            let jsSem = DispatchSemaphore(value: 0)
-                            URLSession.shared.dataTask(with: sURL) { jsData, _, _ in
-                                defer { jsSem.signal() }
-                                if let jsData = jsData, let jsText = String(data: jsData, encoding: .utf8) {
-                                    let paths = self.extractAPIPaths(from: jsText)
-                                    for p in paths {
-                                        discovered.insert(p)
-                                    }
-                                    self.logAuthSnippet(from: jsText, source: sURL.lastPathComponent)
-                                }
-                            }.resume()
-                            _ = jsSem.wait(timeout: .now() + 2.5)
-                        }
-                    }
-                }
+            guard let data = data, let text = String(data: data, encoding: .utf8) else { return }
+            let head = String(text.prefix(1200)).replacingOccurrences(of: "\n", with: " ")
+            self.appendLog("app.js head: \(head)")
+            if let range = text.range(of: "async function start") ?? text.range(of: "function start(") {
+                let end = text.index(range.lowerBound, offsetBy: 900, limitedBy: text.endIndex) ?? text.endIndex
+                let startBody = String(text[range.lowerBound..<end]).replacingOccurrences(of: "\n", with: " ")
+                self.appendLog("app.js start(): \(startBody)")
             }
         }.resume()
-        _ = sem.wait(timeout: .now() + 3.0)
-
-        let sorted = Array(discovered).sorted()
-        appendLog("Discovered API routes: \(sorted.joined(separator: ", "))")
-        return sorted
+        _ = sem.wait(timeout: .now() + 2.0)
     }
 
-    private func extractAPIPaths(from jsText: String) -> [String] {
-        var found: [String] = []
-        let pattern = #"["'`](/api/[a-zA-Z0-9_/-]+)["'`]"#
-        if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
-            let nsRange = NSRange(jsText.startIndex..<jsText.endIndex, in: jsText)
-            let matches = regex.matches(in: jsText, options: [], range: nsRange)
-            for m in matches {
-                if let r = Range(m.range(at: 1), in: jsText) {
-                    found.append(String(jsText[r]))
-                }
-            }
-        }
-        return found
-    }
-
-    private func logAuthSnippet(from text: String, source: String) {
-        let needles = ["Open the web dashboard", "login-form", "local_token", "local-api"]
-        for needle in needles {
-            if let range = text.range(of: needle, options: .caseInsensitive) {
-                let start = text.index(range.lowerBound, offsetBy: -350, limitedBy: text.startIndex) ?? text.startIndex
-                let end = text.index(range.upperBound, offsetBy: 450, limitedBy: text.endIndex) ?? text.endIndex
-                let snippet = String(text[start..<end]).replacingOccurrences(of: "\n", with: " ")
-                self.appendLog("JS[\(source)] '\(needle)': \(snippet)")
-            }
-        }
-    }
-
-    private func performComprehensiveAuthHandshake(
+    private func discoverSignInLinkAndSession(
         root: String,
         token: String,
-        discoveredAPIs: [String],
-        completion: @escaping ([HTTPCookie]) -> Void
+        completion: @escaping ([HTTPCookie], URL) -> Void
     ) {
+        let fallbackURL = URL(string: "\(root)/app/")!
         guard !token.isEmpty else {
-            completion([])
+            completion([], fallbackURL)
             return
         }
 
-        let group = DispatchGroup()
-        var allCookies: [HTTPCookie] = []
-        let lock = NSLock()
-
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieAcceptPolicy = .always
-        config.httpShouldSetCookies = true
-        let session = URLSession(configuration: config)
-
         let encoded = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
-        let authCandidates = discoveredAPIs.filter { path in
-            let lower = path.lowercased()
-            return lower.contains("login") || lower.contains("auth") || lower.contains("session") || lower.contains("token")
-        }
-
-        let payloads: [[String: String]] = [
-            ["token": token],
-            ["local_token": token],
-            ["password": token]
+        let candidateStrings: [String] = [
+            // Query variants on / and /app/
+            "\(root)/?token=\(encoded)",
+            "\(root)/?t=\(encoded)",
+            "\(root)/?key=\(encoded)",
+            "\(root)/?secret=\(encoded)",
+            "\(root)/?code=\(encoded)",
+            "\(root)/?auth=\(encoded)",
+            "\(root)/?session=\(encoded)",
+            "\(root)/?access_token=\(encoded)",
+            "\(root)/?local_token=\(encoded)",
+            "\(root)/?api_token=\(encoded)",
+            "\(root)/?signin=\(encoded)",
+            "\(root)/?login=\(encoded)",
+            "\(root)/app/?t=\(encoded)",
+            "\(root)/app/?key=\(encoded)",
+            "\(root)/app/?secret=\(encoded)",
+            "\(root)/app/?code=\(encoded)",
+            "\(root)/app/?session=\(encoded)",
+            "\(root)/app/?access_token=\(encoded)",
+            "\(root)/app/?signin=\(encoded)",
+            "\(root)/app/?login=\(encoded)",
+            // Subpath + query variants
+            "\(root)/signin?token=\(encoded)",
+            "\(root)/sign-in?token=\(encoded)",
+            "\(root)/callback?token=\(encoded)",
+            "\(root)/session?token=\(encoded)",
+            "\(root)/token?token=\(encoded)",
+            "\(root)/local?token=\(encoded)",
+            "\(root)/local-login?token=\(encoded)",
+            "\(root)/autologin?token=\(encoded)",
+            "\(root)/auto-login?token=\(encoded)",
+            "\(root)/open?token=\(encoded)",
+            "\(root)/enter?token=\(encoded)",
+            "\(root)/start?token=\(encoded)",
+            "\(root)/dashboard?token=\(encoded)",
+            "\(root)/app/signin?token=\(encoded)",
+            "\(root)/app/sign-in?token=\(encoded)",
+            "\(root)/app/login?token=\(encoded)",
+            "\(root)/app/auth?token=\(encoded)",
+            "\(root)/app/callback?token=\(encoded)",
+            "\(root)/app/session?token=\(encoded)",
+            "\(root)/app/token?token=\(encoded)",
+            "\(root)/app/local?token=\(encoded)",
+            "\(root)/app/open?token=\(encoded)",
+            "\(root)/api/signin?token=\(encoded)",
+            "\(root)/api/sign-in?token=\(encoded)",
+            "\(root)/api/callback?token=\(encoded)",
+            "\(root)/api/local?token=\(encoded)",
+            "\(root)/api/auto-login?token=\(encoded)",
+            "\(root)/api/autologin?token=\(encoded)",
+            "\(root)/api/exchange?token=\(encoded)",
+            "\(root)/api/redeem?token=\(encoded)",
+            "\(root)/api/open?token=\(encoded)",
+            // Path parameter variants
+            "\(root)/signin/\(encoded)",
+            "\(root)/sign-in/\(encoded)",
+            "\(root)/login/\(encoded)",
+            "\(root)/auth/\(encoded)",
+            "\(root)/token/\(encoded)",
+            "\(root)/session/\(encoded)",
+            "\(root)/callback/\(encoded)",
+            "\(root)/local/\(encoded)",
+            "\(root)/open/\(encoded)",
+            "\(root)/dashboard/\(encoded)",
+            "\(root)/app/signin/\(encoded)",
+            "\(root)/app/login/\(encoded)",
+            "\(root)/app/auth/\(encoded)",
+            "\(root)/app/token/\(encoded)",
+            "\(root)/app/session/\(encoded)",
+            "\(root)/app/callback/\(encoded)",
+            "\(root)/api/session/\(encoded)",
+            "\(root)/api/auth/\(encoded)",
+            "\(root)/api/login/\(encoded)",
+            "\(root)/api/token/\(encoded)"
         ]
 
-        for path in authCandidates {
-            let fullEndpoint = "\(root)\(path)"
-            if let getURL = URL(string: "\(fullEndpoint)?token=\(encoded)") {
-                group.enter()
-                var getReq = URLRequest(url: getURL)
-                getReq.timeoutInterval = 2.0
-                getReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                getReq.setValue(token, forHTTPHeaderField: "X-Token")
-                getReq.setValue(token, forHTTPHeaderField: "X-Local-Token")
+        let lock = NSLock()
+        var collectedCookies: [HTTPCookie] = []
+        var winningURL: URL? = nil
+        let group = DispatchGroup()
 
-                session.dataTask(with: getReq) { data, response, _ in
-                    defer { group.leave() }
-                    if let httpResp = response as? HTTPURLResponse, httpResp.statusCode != 404 {
-                        let bodyStr = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                        self.appendLog("GET \(path) -> HTTP \(httpResp.statusCode): \(bodyStr.prefix(120))")
-                        if let headerFields = httpResp.allHeaderFields as? [String: String],
-                           let respURL = httpResp.url {
-                            let parsed = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: respURL)
-                            if !parsed.isEmpty {
-                                lock.lock()
-                                allCookies.append(contentsOf: parsed)
-                                lock.unlock()
-                            }
-                        }
+        for urlStr in candidateStrings {
+            guard let probeURL = URL(string: urlStr) else { continue }
+            group.enter()
+
+            let config = URLSessionConfiguration.ephemeral
+            config.httpCookieAcceptPolicy = .always
+            config.httpShouldSetCookies = true
+
+            let catcher = RedirectCookieCatcher()
+            catcher.onResponse = { httpResp, reqURL in
+                if let fields = httpResp.allHeaderFields as? [String: String],
+                   let cookieURL = reqURL ?? httpResp.url {
+                    let parsed = HTTPCookie.cookies(withResponseHeaderFields: fields, for: cookieURL)
+                    if !parsed.isEmpty {
+                        self.appendLog("Redirect Set-Cookie on \(probeURL.path)?\(probeURL.query ?? ""): \(parsed.map { $0.name })")
+                        lock.lock()
+                        collectedCookies.append(contentsOf: parsed)
+                        if winningURL == nil { winningURL = probeURL }
+                        lock.unlock()
                     }
-                }.resume()
+                }
             }
 
-            guard let postURL = URL(string: fullEndpoint) else { continue }
-            for payload in payloads {
-                group.enter()
-                var req = URLRequest(url: postURL)
-                req.httpMethod = "POST"
-                req.timeoutInterval = 2.0
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                req.setValue(token, forHTTPHeaderField: "X-Token")
-                req.setValue(token, forHTTPHeaderField: "X-Local-Token")
-                req.httpBody = try? JSONSerialization.data(withJSONObject: payload, options: [])
+            let session = URLSession(configuration: config, delegate: catcher, delegateQueue: nil)
+            var req = URLRequest(url: probeURL)
+            req.timeoutInterval = 2.0
 
-                session.dataTask(with: req) { data, response, _ in
-                    defer { group.leave() }
-                    guard let httpResp = response as? HTTPURLResponse else { return }
-                    if httpResp.statusCode != 404 && httpResp.statusCode != 405 {
-                        let bodyStr = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                        self.appendLog("POST \(path) -> HTTP \(httpResp.statusCode): \(bodyStr.prefix(120))")
+            session.dataTask(with: req) { _, response, _ in
+                defer {
+                    session.finishTasksAndInvalidate()
+                    group.leave()
+                }
+                guard let httpResp = response as? HTTPURLResponse else { return }
+                let pathAndQuery = probeURL.query != nil ? "\(probeURL.path)?\(probeURL.query!.prefix(14))..." : probeURL.path
+                if httpResp.statusCode != 404 && probeURL.path != "/" && probeURL.path != "/app/" {
+                    self.appendLog("Probe \(pathAndQuery) -> HTTP \(httpResp.statusCode)")
+                }
+                if let fields = httpResp.allHeaderFields as? [String: String],
+                   let cookieURL = httpResp.url {
+                    let parsed = HTTPCookie.cookies(withResponseHeaderFields: fields, for: cookieURL)
+                    if !parsed.isEmpty {
+                        self.appendLog("Response Set-Cookie on \(pathAndQuery): \(parsed.map { $0.name })")
+                        lock.lock()
+                        collectedCookies.append(contentsOf: parsed)
+                        if winningURL == nil { winningURL = probeURL }
+                        lock.unlock()
                     }
-                    if let headerFields = httpResp.allHeaderFields as? [String: String],
-                       let respURL = httpResp.url {
-                        let parsed = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: respURL)
-                        if !parsed.isEmpty {
-                            self.appendLog("Captured \(parsed.count) cookie(s) from POST \(path)")
-                            lock.lock()
-                            allCookies.append(contentsOf: parsed)
-                            lock.unlock()
-                        }
-                    }
-                }.resume()
-            }
+                }
+                if let stored = config.httpCookieStorage?.cookies, !stored.isEmpty {
+                    lock.lock()
+                    collectedCookies.append(contentsOf: stored)
+                    if winningURL == nil { winningURL = probeURL }
+                    lock.unlock()
+                }
+            }.resume()
         }
 
         group.notify(queue: .global(qos: .userInitiated)) {
-            if let stored = config.httpCookieStorage?.cookies {
-                lock.lock()
-                allCookies.append(contentsOf: stored)
-                lock.unlock()
-            }
-            completion(allCookies)
+            let uniqueCookies = self.deduplicateCookies(collectedCookies)
+            let finalTarget = winningURL ?? URL(string: "\(root)/app/?token=\(encoded)#token=\(encoded)")!
+            self.appendLog("Auth discovery complete: winningURL=\(winningURL?.absoluteString ?? "none"), cookies=\(uniqueCookies.count)")
+            completion(uniqueCookies, finalTarget)
         }
+    }
+
+    private func deduplicateCookies(_ cookies: [HTTPCookie]) -> [HTTPCookie] {
+        var seen = Set<String>()
+        var result: [HTTPCookie] = []
+        for c in cookies {
+            let key = "\(c.name)=\(c.value)"
+            if !seen.contains(key) {
+                seen.insert(key)
+                result.append(c)
+            }
+        }
+        return result
     }
 
     private func startStatusPolling() {
@@ -366,13 +358,11 @@ final class CoreManager: ObservableObject {
                 let c = MobileExitCountry()
                 let on = MobileIsOn()
                 let pending = MobileConnectPending()
-                let spd = MobileSpeed()
 
                 if self.proxyAddress != p { self.proxyAddress = p }
                 if self.exitCountry != c { self.exitCountry = c }
                 if self.isProxyOn != on { self.isProxyOn = on }
                 if self.isConnecting != pending { self.isConnecting = pending }
-                if self.speedText != spd { self.speedText = spd }
             }
         }
     }
@@ -390,14 +380,12 @@ final class CoreManager: ObservableObject {
             return
         }
         let root = rawAddr.hasPrefix("http") ? rawAddr : "http://\(rawAddr)"
-        let apis = inspectFrontendAndDiscoverAPIs(root: root)
-        performComprehensiveAuthHandshake(root: root, token: authToken, discoveredAPIs: apis) { capturedCookies in
-            let refreshedURL = self.buildAuthenticatedAppURL(root: root, token: self.authToken)
+        discoverSignInLinkAndSession(root: root, token: authToken) { capturedCookies, targetURL in
             DispatchQueue.main.async {
                 self.serverCookies = capturedCookies
                 self.dashboardURL = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    self.dashboardURL = refreshedURL
+                    self.dashboardURL = targetURL
                 }
             }
         }
@@ -625,27 +613,6 @@ struct DashboardWebView: UIViewRepresentable {
                     report('FETCH ' + resp.status + ' ' + reqUrl + ' -> ' + snippet);
                 }
                 return resp;
-            };
-            const origOpen = XMLHttpRequest.prototype.open;
-            const origSend = XMLHttpRequest.prototype.send;
-            XMLHttpRequest.prototype.open = function(method, xhrUrl) {
-                this._diagUrl = xhrUrl;
-                return origOpen.apply(this, arguments);
-            };
-            XMLHttpRequest.prototype.send = function() {
-                if (tok && this._diagUrl && (this._diagUrl.startsWith('/') || this._diagUrl.includes('127.0.0.1'))) {
-                    try {
-                        this.setRequestHeader('Authorization', 'Bearer ' + tok);
-                        this.setRequestHeader('X-Token', tok);
-                        this.setRequestHeader('X-Local-Token', tok);
-                    } catch (e) {}
-                }
-                this.addEventListener('load', () => {
-                    if (this.status >= 400 || (this._diagUrl && this._diagUrl.includes('/api/'))) {
-                        report('XHR ' + this.status + ' ' + this._diagUrl + ' -> ' + String(this.responseText || '').slice(0, 180));
-                    }
-                });
-                return origSend.apply(this, arguments);
             };
         })();
         """
