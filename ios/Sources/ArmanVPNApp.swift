@@ -1,7 +1,7 @@
 import SwiftUI
 import WebKit
 import AVFoundation
-import Mobile
+import Core
 
 @main
 struct ArmanVPNApp: App {
