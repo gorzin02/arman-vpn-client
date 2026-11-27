@@ -461,8 +461,7 @@ struct ContentView: View {
                 Button(coreManager.isProxyOn || coreManager.isConnecting ? "قطع" : "اتصال") {
                     coreManager.toggleConnection()
                 }
-                .font(.caption)
-                .bold()
+                .font(.system(size: 12, weight: .bold))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background((coreManager.isProxyOn || coreManager.isConnecting) ? Color.red.opacity(0.2) : Color.green.opacity(0.2))
@@ -481,8 +480,7 @@ struct ContentView: View {
                 Button("↻") {
                     coreManager.reloadDashboard()
                 }
-                .font(.caption)
-                .bold()
+                .font(.system(size: 13, weight: .bold))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(Color.secondary.opacity(0.15))
