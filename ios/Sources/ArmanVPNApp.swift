@@ -20,6 +20,8 @@ struct ArmanVPNApp: App {
 
 final class CoreManager: ObservableObject {
     @Published var dashboardURL: URL?
+    @Published var authToken: String = ""
+    @Published var proxyAddress: String = "127.0.0.1:10810"
     @Published var statusMessage: String = "در حال راه‌اندازی هسته..."
     private var audioEngine: AVAudioEngine?
 
@@ -39,19 +41,51 @@ final class CoreManager: ObservableObject {
             }
 
             var rawAddr = ""
-            for _ in 0..<25 {
-                let addr: String? = MobileDashboardAddress()
-                if let validAddr = addr, !validAddr.isEmpty {
+            var token = ""
+            for _ in 0..<35 {
+                if rawAddr.isEmpty, let validAddr = MobileDashboardAddress(), !validAddr.isEmpty {
                     rawAddr = validAddr
+                }
+                if token.isEmpty, let validToken = MobileDashboardToken(), !validToken.isEmpty {
+                    token = validToken
+                }
+                if !rawAddr.isEmpty && !token.isEmpty {
                     break
                 }
                 Thread.sleep(forTimeInterval: 0.2)
             }
+
+            let liveProxy = MobileProxyAddress() ?? ""
             let base = rawAddr.isEmpty ? "127.0.0.1:10820" : rawAddr
-            let fullURL = base.hasPrefix("http") ? "\(base)/app/" : "http://\(base)/app/"
-            DispatchQueue.main.async {
-                self.dashboardURL = URL(string: fullURL)
+            let root = base.hasPrefix("http") ? base : "http://\(base)"
+            var components = URLComponents(string: "\(root)/app/")
+            if !token.isEmpty {
+                components?.queryItems = [URLQueryItem(name: "token", value: token)]
             }
+            let finalURL = components?.url ?? URL(string: "\(root)/app/")
+
+            DispatchQueue.main.async {
+                if !liveProxy.isEmpty {
+                    self.proxyAddress = liveProxy
+                }
+                self.authToken = token
+                self.dashboardURL = finalURL
+            }
+        }
+    }
+
+    func reloadDashboard() {
+        guard let currentURL = dashboardURL else { return }
+        let latestToken = MobileDashboardToken() ?? authToken
+        if !latestToken.isEmpty {
+            authToken = latestToken
+        }
+        if let liveProxy = MobileProxyAddress(), !liveProxy.isEmpty {
+            proxyAddress = liveProxy
+        }
+        dashboardURL = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            self.dashboardURL = currentURL
         }
     }
 
@@ -86,17 +120,12 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("پراکسی محلی: 127.0.0.1:10810 (SOCKS5 / HTTP)")
+                Text("پراکسی محلی: \(coreManager.proxyAddress) (SOCKS5 / HTTP)")
                     .font(.caption)
                     .bold()
                 Spacer()
                 Button("بارگذاری مجدد") {
-                    if let url = coreManager.dashboardURL {
-                        coreManager.dashboardURL = nil
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                            coreManager.dashboardURL = url
-                        }
-                    }
+                    coreManager.reloadDashboard()
                 }
                 .font(.caption)
             }
@@ -105,7 +134,7 @@ struct ContentView: View {
             .background(Color(.systemGroupedBackground))
 
             if let url = coreManager.dashboardURL {
-                DashboardWebView(url: url)
+                DashboardWebView(url: url, token: coreManager.authToken)
             } else {
                 Spacer()
                 ProgressView(coreManager.statusMessage)
@@ -117,10 +146,30 @@ struct ContentView: View {
 
 struct DashboardWebView: UIViewRepresentable {
     let url: URL
+    let token: String
 
     func makeUIView(context: Context) -> WKWebView {
-        let webView = WKWebView()
-        webView.load(URLRequest(url: url))
+        let config = WKWebViewConfiguration()
+        let webView = WKWebView(frame: .zero, configuration: config)
+
+        var request = URLRequest(url: url)
+        if !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            let cookieProps: [HTTPCookiePropertyKey: Any] = [
+                .domain: url.host ?? "127.0.0.1",
+                .path: "/",
+                .name: "token",
+                .value: token
+            ]
+            if let cookie = HTTPCookie(properties: cookieProps) {
+                config.websiteDataStore.httpCookieStore.setCookie(cookie) {
+                    webView.load(request)
+                }
+                return webView
+            }
+        }
+
+        webView.load(request)
         return webView
     }
 
