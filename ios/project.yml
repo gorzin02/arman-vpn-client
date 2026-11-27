@@ -1,0 +1,22 @@
+name: ArmanVPN
+options:
+  bundleIdPrefix: com.local.armanvpn
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  ArmanVPN:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    dependencies:
+      - framework: Core.xcframework
+        embed: true
+    info:
+      path: Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.local.armanvpn
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""
