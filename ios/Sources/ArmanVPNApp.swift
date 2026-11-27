@@ -236,21 +236,8 @@ final class CoreManager: ObservableObject {
         }
     }
 
-    private func contexts(of keyword: String, in text: String, radius: Int = 200, limit: Int = 2) -> [String] {
-        var out: [String] = []
-        var searchRange = text.startIndex..<text.endIndex
-        while out.count < limit,
-              let r = text.range(of: keyword, options: .caseInsensitive, range: searchRange) {
-            let lo = text.index(r.lowerBound, offsetBy: -radius, limitedBy: text.startIndex) ?? text.startIndex
-            let hi = text.index(r.upperBound, offsetBy: radius, limitedBy: text.endIndex) ?? text.endIndex
-            out.append(String(text[lo..<hi]).replacingOccurrences(of: "\n", with: " "))
-            searchRange = r.upperBound..<text.endIndex
-        }
-        return out
-    }
-
-    /// Lists the API paths the dashboard uses, tests the safe GET ones with
-    /// the X-Local-Token header, and logs how app.js handles login/session.
+    /// Lists the API paths the dashboard uses and tests the safe GET ones
+    /// with the X-Local-Token header.
     func runAPIReport() {
         let addr = MobileDashboardAddress()
         let token = MobileDashboardToken()
@@ -277,14 +264,9 @@ final class CoreManager: ObservableObject {
             let paths = found.sorted()
             self.appendLog("API report: endpoints in app.js = \(paths.joined(separator: " "))")
 
-            for key in ["login", "signin", "password", "Authorization", "authenticated"] {
-                for ctx in self.contexts(of: key, in: js) {
-                    self.appendLog("app.js [\(key)]: \(ctx)")
-                }
-            }
-
+            // "backup" exports the whole configuration, so it is never fetched here.
             let skip = ["stream", "logout", "quit", "shutdown", "restart", "reset",
-                        "delete", "clear", "remove", "update", "install", "upgrade"]
+                        "delete", "clear", "remove", "update", "install", "upgrade", "backup"]
             for p in paths where !skip.contains(where: { p.lowercased().contains($0) }) {
                 self.fetchLocal(root: root, path: p, token: token) { code, data, err in
                     self.appendLog("API GET \(p) -> \(code) \(err ?? self.snippet(data, token: token))")
@@ -519,10 +501,27 @@ struct DashboardWebView: UIViewRepresentable {
             function isLocal(u) {
                 return u.startsWith('/') || u.includes('127.0.0.1') || u.includes('localhost');
             }
+            function pathOf(u) {
+                try { return new URL(u, location.href).pathname; } catch (e) { return u; }
+            }
 
             const origFetch = window.fetch;
             window.fetch = async function(input, init) {
-                const reqUrl = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                const reqUrl = (typeof input === 'string') ? input : (input && input.url ? input.url : String(input || ''));
+                const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+
+                // The dashboard page decides whether to show its login form from
+                // GET /api/session, which only knows the panel-password session.
+                // Every other API call is authorized by the X-Local-Token header,
+                // so inside this app the local token counts as being signed in.
+                if (tok && method === 'GET' && pathOf(reqUrl) === '/api/session') {
+                    report('SHIM GET /api/session -> authenticated via local token');
+                    return new Response(
+                        JSON.stringify({ app_only: true, authenticated: true, login_required: false }),
+                        { status: 200, headers: { 'Content-Type': 'application/json' } }
+                    );
+                }
+
                 const nextInit = Object.assign({}, init || {});
                 const headers = new Headers(nextInit.headers || (input && input.headers ? input.headers : undefined));
                 if (tok && isLocal(reqUrl)) {
@@ -537,7 +536,7 @@ struct DashboardWebView: UIViewRepresentable {
                         resp.clone().text().then(function(t) {
                             var s = String(t).slice(0, 180);
                             if (tok) { s = s.split(tok).join('***'); }
-                            report('FETCH ' + resp.status + ' ' + reqUrl + ' -> ' + s);
+                            report('FETCH ' + method + ' ' + resp.status + ' ' + reqUrl + ' -> ' + s);
                         }).catch(function() {});
                     }
                 } catch (e) {}
