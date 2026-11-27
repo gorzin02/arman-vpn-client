@@ -1,0 +1,42 @@
+workflows:
+  ios-unsigned-ipa:
+    name: Build Unsigned iOS IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install Go, XcodeGen and Gomobile
+        script: |
+          which go || brew install go
+          brew install xcodegen
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          gomobile init
+      - name: Build Go Core XCFramework
+        script: |
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          cd core
+          gomobile bind -target=ios -o ../ios/Core.xcframework ./mobile
+      - name: Generate Xcode Project and Archive
+        script: |
+          cd ios
+          xcodegen generate
+          xcodebuild -project ArmanVPN.xcodeproj \
+            -scheme ArmanVPN \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/ArmanVPN.xcarchive \
+            archive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Package Unsigned IPA
+        script: |
+          cd ios
+          mkdir -p Payload
+          cp -r build/ArmanVPN.xcarchive/Products/Applications/ArmanVPN.app Payload/
+          zip -r ArmanVPN-iOS.ipa Payload
+    artifacts:
+      - ios/ArmanVPN-iOS.ipa
