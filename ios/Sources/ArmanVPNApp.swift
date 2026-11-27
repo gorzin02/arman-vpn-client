@@ -28,23 +28,29 @@ final class CoreManager: ObservableObject {
 
         DispatchQueue.global(qos: .userInitiated).async {
             let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!.path
-            do {
-                try MobileStart(docsDir, true)
-                var rawAddr = ""
-                for _ in 0..<25 {
-                    rawAddr = MobileDashboardAddress()
-                    if !rawAddr.isEmpty { break }
-                    Thread.sleep(forTimeInterval: 0.2)
-                }
-                let base = rawAddr.isEmpty ? "127.0.0.1:10820" : rawAddr
-                let fullURL = base.hasPrefix("http") ? "\(base)/app/" : "http://\(base)/app/"
+            var startError: NSError?
+            let started = MobileStart(docsDir, true, &startError)
+            if !started {
+                let errText = startError?.localizedDescription ?? "خطای نامشخص"
                 DispatchQueue.main.async {
-                    self.dashboardURL = URL(string: fullURL)
+                    self.statusMessage = "خطا در اجرای هسته: \(errText)"
                 }
-            } catch {
-                DispatchQueue.main.async {
-                    self.statusMessage = "خطا در اجرای هسته: \(error.localizedDescription)"
+                return
+            }
+
+            var rawAddr = ""
+            for _ in 0..<25 {
+                let addr: String? = MobileDashboardAddress()
+                if let validAddr = addr, !validAddr.isEmpty {
+                    rawAddr = validAddr
+                    break
                 }
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            let base = rawAddr.isEmpty ? "127.0.0.1:10820" : rawAddr
+            let fullURL = base.hasPrefix("http") ? "\(base)/app/" : "http://\(base)/app/"
+            DispatchQueue.main.async {
+                self.dashboardURL = URL(string: fullURL)
             }
         }
     }
