@@ -22,22 +22,23 @@ struct ArmanVPNApp: App {
 final class CoreManager: ObservableObject {
     @Published var dashboardURL: URL?
     @Published var authToken: String = ""
-    @Published var serverCookies: [HTTPCookie] = []
-    @Published var proxyAddress: String = "127.0.0.1:10810"
+    @Published var proxyAddress: String = ""
+    @Published var exitCountry: String = ""
     @Published var statusMessage: String = "در حال راه‌اندازی هسته..."
     @Published var fatalDiagnosis: String? = nil
     @Published var diagnosticLogs: [String] = []
     @Published var showDiagnostics: Bool = false
 
     private var audioEngine: AVAudioEngine?
+    private var statusTimer: Timer?
     private var hasStarted = false
 
     func appendLog(_ line: String) {
         DispatchQueue.main.async {
             let timestamp = ISO8601DateFormatter().string(from: Date())
             self.diagnosticLogs.append("[\(timestamp)] \(line)")
-            if self.diagnosticLogs.count > 80 {
-                self.diagnosticLogs.removeFirst(self.diagnosticLogs.count - 80)
+            if self.diagnosticLogs.count > 100 {
+                self.diagnosticLogs.removeFirst(self.diagnosticLogs.count - 100)
             }
         }
     }
@@ -55,6 +56,7 @@ final class CoreManager: ObservableObject {
         hasStarted = true
         enableBackgroundKeepAlive()
         MobileNetworkChanged(true)
+        startStatusPolling()
 
         DispatchQueue.global(qos: .userInitiated).async {
             let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!.path
@@ -112,95 +114,107 @@ final class CoreManager: ObservableObject {
                 self.setDiagnosis("فایل توکن ورود توسط هسته ساخته نشد (DashboardToken خالی است).\n\(coreSnap)")
             }
 
-            let liveProxy = MobileProxyAddress()
-            let base = rawAddr
-            let root = base.hasPrefix("http") ? base : "http://\(base)"
+            let root = rawAddr.hasPrefix("http") ? rawAddr : "http://\(rawAddr)"
+            self.inspectFrontendAuthLogic(root: root)
 
-            self.performServerAuthHandshake(root: root, token: token) { capturedCookies, finalAppURL in
-                DispatchQueue.main.async {
-                    if !liveProxy.isEmpty {
-                        self.proxyAddress = liveProxy
-                    }
-                    self.authToken = token
-                    self.serverCookies = capturedCookies
-                    self.dashboardURL = finalAppURL
-                }
+            let finalURL = self.buildAuthenticatedAppURL(root: root, token: token)
+            let liveProxy = MobileProxyAddress()
+            let liveCountry = MobileExitCountry()
+
+            self.appendLog("Opening WebView URL: \(finalURL.absoluteString)")
+            DispatchQueue.main.async {
+                self.proxyAddress = liveProxy
+                self.exitCountry = liveCountry
+                self.authToken = token
+                self.dashboardURL = finalURL
             }
         }
     }
 
-    private func performServerAuthHandshake(
-        root: String,
-        token: String,
-        completion: @escaping ([HTTPCookie], URL) -> Void
-    ) {
-        let group = DispatchGroup()
-        var allCookies: [HTTPCookie] = []
-        let cookieLock = NSLock()
+    private func buildAuthenticatedAppURL(root: String, token: String) -> URL {
+        guard !token.isEmpty else {
+            return URL(string: "\(root)/app/")!
+        }
+        let encoded = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
+        var components = URLComponents(string: "\(root)/app/")
+        components?.queryItems = [
+            URLQueryItem(name: "token", value: token),
+            URLQueryItem(name: "key", value: token),
+            URLQueryItem(name: "auth", value: token)
+        ]
+        // Pass raw token in hash (#<token>) as used by desktop tray "Web dashboard"
+        components?.percentEncodedFragment = encoded
+        return components?.url ?? URL(string: "\(root)/app/#\(encoded)")!
+    }
 
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieAcceptPolicy = .always
-        config.httpShouldSetCookies = true
-        let session = URLSession(configuration: config)
+    private func inspectFrontendAuthLogic(root: String) {
+        guard let appURL = URL(string: "\(root)/app/") else { return }
+        let sem = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: appURL) { data, _, _ in
+            defer { sem.signal() }
+            guard let data = data, let html = String(data: data, encoding: .utf8) else { return }
+            self.extractAuthSnippet(from: html, source: "/app/index.html")
 
-        let encodedToken = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
-        let probeStrings = token.isEmpty
-            ? ["\(root)/app/"]
-            : [
-                "\(root)/?token=\(encodedToken)",
-                "\(root)/auth?token=\(encodedToken)",
-                "\(root)/login?token=\(encodedToken)",
-                "\(root)/app/?token=\(encodedToken)"
-            ]
-
-        for urlStr in probeStrings {
-            guard let probeURL = URL(string: urlStr) else { continue }
-            group.enter()
-            var req = URLRequest(url: probeURL)
-            req.timeoutInterval = 3.0
-            if !token.isEmpty {
-                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                req.setValue(token, forHTTPHeaderField: "X-Token")
-                req.setValue(token, forHTTPHeaderField: "X-Local-Token")
-            }
-
-            session.dataTask(with: req) { _, response, error in
-                defer { group.leave() }
-                if let error = error {
-                    self.appendLog("Handshake [\(probeURL.path)] error: \(error.localizedDescription)")
-                    return
-                }
-                if let httpResp = response as? HTTPURLResponse {
-                    self.appendLog("Handshake [\(probeURL.path)] -> HTTP \(httpResp.statusCode)")
-                    if let headerFields = httpResp.allHeaderFields as? [String: String],
-                       let respURL = httpResp.url {
-                        let parsed = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: respURL)
-                        if !parsed.isEmpty {
-                            self.appendLog("Captured \(parsed.count) cookie(s) from \(probeURL.path)")
-                            cookieLock.lock()
-                            allCookies.append(contentsOf: parsed)
-                            cookieLock.unlock()
+            // Find inline or linked JS script src
+            let pattern = #"<script[^>]+src=["']([^"']+)["']"#
+            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) {
+                let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+                let matches = regex.matches(in: html, options: [], range: nsRange)
+                for match in matches {
+                    if let srcRange = Range(match.range(at: 1), in: html) {
+                        let src = String(html[srcRange])
+                        let scriptURL: URL?
+                        if src.hasPrefix("http") {
+                            scriptURL = URL(string: src)
+                        } else if src.hasPrefix("/") {
+                            scriptURL = URL(string: "\(root)\(src)")
+                        } else {
+                            scriptURL = URL(string: "\(root)/app/\(src)")
+                        }
+                        if let sURL = scriptURL {
+                            let jsSem = DispatchSemaphore(value: 0)
+                            URLSession.shared.dataTask(with: sURL) { jsData, _, _ in
+                                defer { jsSem.signal() }
+                                if let jsData = jsData, let jsText = String(data: jsData, encoding: .utf8) {
+                                    self.extractAuthSnippet(from: jsText, source: sURL.lastPathComponent)
+                                }
+                            }.resume()
+                            _ = jsSem.wait(timeout: .now() + 2.0)
                         }
                     }
                 }
-            }.resume()
+            }
+        }.resume()
+        _ = sem.wait(timeout: .now() + 2.5)
+    }
+
+    private func extractAuthSnippet(from text: String, source: String) {
+        let needles = ["Sign in to the proxy console", "proxy console", "local-api.token", "location.hash"]
+        for needle in needles {
+            if let range = text.range(of: needle, options: .caseInsensitive) {
+                let start = text.index(range.lowerBound, offsetBy: -220, limitedBy: text.startIndex) ?? text.startIndex
+                let end = text.index(range.upperBound, offsetBy: 260, limitedBy: text.endIndex) ?? text.endIndex
+                let snippet = String(text[start..<end]).replacingOccurrences(of: "\n", with: " ")
+                self.appendLog("JS[\(source)] matched '\(needle)': \(snippet)")
+                break
+            }
         }
+    }
 
-        group.notify(queue: .global(qos: .userInitiated)) {
-            if let stored = config.httpCookieStorage?.cookies {
-                cookieLock.lock()
-                allCookies.append(contentsOf: stored)
-                cookieLock.unlock()
+    private func startStatusPolling() {
+        DispatchQueue.main.async {
+            self.statusTimer?.invalidate()
+            self.statusTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+                guard let self = self else { return }
+                let p = MobileProxyAddress()
+                let c = MobileExitCountry()
+                if self.proxyAddress != p {
+                    self.proxyAddress = p
+                }
+                if self.exitCountry != c {
+                    self.exitCountry = c
+                }
             }
-
-            var components = URLComponents(string: "\(root)/app/")
-            if !token.isEmpty {
-                components?.queryItems = [URLQueryItem(name: "token", value: token)]
-                components?.fragment = "token=\(encodedToken)"
-            }
-            let finalURL = components?.url ?? URL(string: "\(root)/app/")!
-            self.appendLog("Final WebView URL: \(finalURL.absoluteString) (cookies=\(allCookies.count))")
-            completion(allCookies, finalURL)
         }
     }
 
@@ -211,24 +225,16 @@ final class CoreManager: ObservableObject {
         if !latestToken.isEmpty {
             authToken = latestToken
         }
-        let liveProxy = MobileProxyAddress()
-        if !liveProxy.isEmpty {
-            proxyAddress = liveProxy
-        }
         let rawAddr = MobileDashboardAddress()
         if rawAddr.isEmpty {
             setDiagnosis("آدرس داشبورد هنگام بارگذاری مجدد خالی بود.\n\(MobileDiagnostics())")
             return
         }
         let root = rawAddr.hasPrefix("http") ? rawAddr : "http://\(rawAddr)"
-        performServerAuthHandshake(root: root, token: authToken) { capturedCookies, finalAppURL in
-            DispatchQueue.main.async {
-                self.serverCookies = capturedCookies
-                self.dashboardURL = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    self.dashboardURL = finalAppURL
-                }
-            }
+        let refreshedURL = buildAuthenticatedAppURL(root: root, token: authToken)
+        dashboardURL = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            self.dashboardURL = refreshedURL
         }
     }
 
@@ -265,9 +271,16 @@ struct ContentView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("پراکسی: \(coreManager.proxyAddress)")
-                        .font(.caption)
-                        .bold()
+                    if coreManager.proxyAddress.isEmpty {
+                        Text("پراکسی محلی: در انتظار اتصال (127.0.0.1:10810)")
+                            .font(.caption)
+                            .bold()
+                    } else {
+                        Text("پراکسی فعال: \(coreManager.proxyAddress) \(coreManager.exitCountry.isEmpty ? "" : "(\(coreManager.exitCountry))")")
+                            .font(.caption)
+                            .bold()
+                            .foregroundColor(.green)
+                    }
                     Text("SOCKS5 / HTTP")
                         .font(.caption2)
                         .foregroundColor(.secondary)
@@ -329,7 +342,7 @@ struct ContentView: View {
                             .font(.system(size: 10, design: .monospaced))
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(maxHeight: 150)
+                    .frame(maxHeight: 160)
                 }
                 .padding(10)
                 .background(Color(.secondarySystemBackground))
@@ -339,7 +352,6 @@ struct ContentView: View {
                 DashboardWebView(
                     url: url,
                     token: coreManager.authToken,
-                    cookies: coreManager.serverCookies,
                     coreManager: coreManager
                 )
             } else {
@@ -364,7 +376,6 @@ final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 struct DashboardWebView: UIViewRepresentable {
     let url: URL
     let token: String
-    let cookies: [HTTPCookie]
     let coreManager: CoreManager
 
     func makeCoordinator() -> Coordinator {
@@ -396,17 +407,24 @@ struct DashboardWebView: UIViewRepresentable {
                 } catch (e) {}
             }
             if (tok) {
-                try {
-                    localStorage.setItem('token', tok);
-                    localStorage.setItem('auth_token', tok);
-                    localStorage.setItem('local_token', tok);
-                    localStorage.setItem('access_token', tok);
-                    localStorage.setItem('arman_token', tok);
-                    sessionStorage.setItem('token', tok);
-                    sessionStorage.setItem('local_token', tok);
-                } catch (e) {
-                    report('Storage error: ' + e);
+                if (!window.location.hash || window.location.hash.length < 10) {
+                    try { window.location.hash = tok; } catch (e) {}
                 }
+                const keys = [
+                    'token', 'local-api.token', 'local_api_token', 'localApiToken',
+                    'dashboard_token', 'dashboardToken', 'dashboard.token',
+                    'api_token', 'apiToken', 'auth_token', 'authToken',
+                    'local_token', 'localToken', 'access_token', 'console_token', 'arman_token'
+                ];
+                for (const k of keys) {
+                    try { localStorage.setItem(k, tok); } catch (e) {}
+                    try { sessionStorage.setItem(k, tok); } catch (e) {}
+                }
+                try {
+                    document.cookie = 'token=' + tok + '; path=/';
+                    document.cookie = 'local-api.token=' + tok + '; path=/';
+                    document.cookie = 'dashboard_token=' + tok + '; path=/';
+                } catch (e) {}
             }
             const origFetch = window.fetch;
             window.fetch = async function(input, init) {
@@ -469,9 +487,9 @@ struct DashboardWebView: UIViewRepresentable {
             request.setValue(token, forHTTPHeaderField: "X-Local-Token")
         }
 
-        var cookiesToSet = cookies
+        var cookiesToSet: [HTTPCookie] = []
         if !token.isEmpty {
-            for cookieName in ["token", "session", "auth_token", "local_token"] {
+            for cookieName in ["token", "local-api.token", "dashboard_token", "session", "auth_token"] {
                 let props: [HTTPCookiePropertyKey: Any] = [
                     .domain: url.host ?? "127.0.0.1",
                     .path: "/",
